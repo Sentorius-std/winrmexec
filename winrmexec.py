@@ -604,7 +604,9 @@ class Transport:
             rsp = self._send(req)
 
         if rsp.status_code not in (200, 500):
-            raise TransportError(f"unexcpected response: {rsp.status_code}")
+            body = rsp.text.strip()[:300] if rsp.text else ""
+            body = f" | body: {body}" if body else ""
+            raise TransportError(f"unexpected response: HTTP {rsp.status_code}{body}")
 
         return rsp.content
 
@@ -616,7 +618,16 @@ class Transport:
         if rsp.status_code == 200 and not www_auth:
             return b""
         elif not www_auth.startswith(f"{proto} "):
-            raise TransportError(f"{proto}: {phase}")
+            hint = {
+                401: "authentication failed (wrong password/hash, account locked, or clock skew for Kerberos)",
+                403: "authenticated but access denied (user likely not in 'Remote Management Users' or 'Administrators' group)",
+                404: "WinRM endpoint not found (wrong URL/port, or WinRM not configured)",
+                500: "server error (often unsupported auth mechanism)",
+                503: "WinRM service unavailable",
+            }.get(rsp.status_code, "unexpected response")
+            body = rsp.text.strip()[:200] if rsp.text else ""
+            body = f" | body: {body}" if body else ""
+            raise TransportError(f"{proto}:{phase} HTTP {rsp.status_code} - {hint} | WWW-Authenticate: {www_auth!r}{body}")
 
         return b64decode(www_auth.removeprefix(f"{proto} "))
 
@@ -1279,6 +1290,9 @@ def create_transport(args):
 
     aes_key = args.aesKey
     nt_hash = args.hashes.split(':')[1] if ':' in args.hashes else ""
+    if nt_hash and (len(nt_hash) != 32 or not all(c in '0123456789abcdefABCDEF' for c in nt_hash)):
+        logging.fatal(f"invalid NT hash: must be 32 hex chars, got {len(nt_hash)} ('{nt_hash}')")
+        sys.exit(1)
     has_creds = password or nt_hash or aes_key
 
     if username and not (has_creds or args.no_pass):
@@ -1379,7 +1393,99 @@ def create_transport(args):
             logging.info("Kerberos via GSS failed, trying SPNEGO")
             return SPNEGOTransport(url, krb_creds)
     else:
-        return SPNEGOTransport(url, nt_creds)
+        try:
+            return SPNEGOTransport(url, nt_creds)
+        except TransportError as e:
+            if "401" not in str(e) or not domain or not has_creds:
+                raise
+            logging.info(f"NTLM/SPNEGO failed ({e}); auto-falling back to Kerberos")
+            import socket as _s
+            if args.dc_ip:
+                dc_ip = args.dc_ip
+            else:
+                dc_ip = None
+                try:
+                    dc_ip = _s.gethostbyname(domain)
+                    logging.info(f"auto: resolved DC {domain} -> {dc_ip} via DNS/hosts")
+                except Exception:
+                    pass
+                if not dc_ip:
+                    try:
+                        tip = _s.gethostbyname(targetName) if not targetName.replace('.','').isdigit() else targetName
+                        ip_address(tip)
+                        base = ".".join(tip.split(".")[:3])
+                        logging.info(f"auto: scanning {base}.0/24 for Kerberos (TCP/88)...")
+                        from concurrent.futures import ThreadPoolExecutor, as_completed
+                        def probe(ip):
+                            try:
+                                s = _s.socket(_s.AF_INET, _s.SOCK_STREAM)
+                                s.settimeout(0.6)
+                                r = s.connect_ex((ip, 88))
+                                s.close()
+                                return ip if r == 0 else None
+                            except Exception:
+                                return None
+                        candidates = [f"{base}.{i}" for i in range(1, 255)]
+                        with ThreadPoolExecutor(max_workers=64) as pool:
+                            for fut in as_completed([pool.submit(probe, ip) for ip in candidates]):
+                                r = fut.result()
+                                if r:
+                                    dc_ip = r
+                                    logging.info(f"auto: found KDC at {dc_ip}")
+                                    break
+                    except Exception:
+                        pass
+                if not dc_ip:
+                    logging.fatal(f"auto-Kerberos: can't find DC for '{domain}'; set '-dc-ip' or add '{domain}' to /etc/hosts")
+                    raise e
+            spn_host = targetName
+            try:
+                ip_address(targetName)
+                # try system DNS first, then query DC directly (dnspython), then NetBIOS
+                resolved = None
+                try:
+                    resolved = _s.gethostbyaddr(targetName)[0]
+                except Exception:
+                    pass
+                if not resolved:
+                    try:
+                        import dns.resolver, dns.reversename
+                        r = dns.resolver.Resolver(configure=False)
+                        r.nameservers = [dc_ip]
+                        r.lifetime = 3
+                        rev = dns.reversename.from_address(targetName)
+                        resolved = str(r.resolve(rev, "PTR")[0]).rstrip(".")
+                    except Exception:
+                        pass
+                if not resolved:
+                    try:
+                        from impacket.smbconnection import SMBConnection
+                        c = SMBConnection(targetName, targetName, timeout=3)
+                        try: c.login("", "")
+                        except Exception: pass
+                        srv = c.getServerDNSHostName() or c.getServerName()
+                        dns_dom = c.getServerDNSDomainName() or domain
+                        c.close()
+                        if srv:
+                            resolved = srv if "." in srv else f"{srv}.{dns_dom}"
+                    except Exception:
+                        pass
+                if resolved:
+                    spn_host = resolved
+                    logging.info(f"auto: reverse DNS {targetName} -> {spn_host}")
+                else:
+                    logging.fatal(f"auto-Kerberos needs hostname for target IP {targetName}: add to /etc/hosts or use '-spn HTTP/<fqdn>@{domain}'")
+                    raise e
+            except ValueError:
+                pass
+            spn = args.spn or f"HTTP/{spn_host}@{domain}"
+            logging.info(f"auto: using SPN {spn}")
+            krb = get_krb_creds(dc_ip, spn, domain, username, password, nt_hash, aes_key)
+            try:
+                return KerberosTransport(url, krb)
+            except TransportError:
+                logging.info("Kerberos via GSS failed, trying SPNEGO")
+                return SPNEGOTransport(url, krb)
 
 
 def argument_parser():
